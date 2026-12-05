@@ -3,6 +3,9 @@
 #   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 torch>=2.4
 
+# web interface
+gradio
+
 # reconstruction
 pycolmap>=4.0          # COLMAP structure-from-motion (camera poses)
 numpy
