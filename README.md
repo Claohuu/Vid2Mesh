@@ -46,6 +46,7 @@ python -m venv .venv
 .venv\Scripts\activate            # Windows  (macOS/Linux: source .venv/bin/activate)
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128   # NVIDIA GPU
 pip install -r requirements.txt
+pip install gradio
 ```
 
 ## Usage
