@@ -39,6 +39,20 @@ optimisation -> anomaly handling (floaters) -> output (marching cubes).
 | `src/reconstruction.py` | Orchestrator | Runs everything; command line and `reconstruct()` function for the website / experiments. |
 | `src/synthetic_scene.py` | Testing | Ray-traced test object with known cameras and geometry; evaluates pose error, Chamfer distance and F-score. |
 
+Frame-selection half (video -> the K clearest frames that cover every side). Pretrained
+models only, nothing is trained.
+
+| File | What it does |
+|---|---|
+| `src/frame_extractor.py` | Cuts a video into candidate frames, about 3 per second (OpenCV). |
+| `src/keyframe_selector.py` | Scores frames (MUSIQ, CLIP-IQA, NIQE, BRISQUE via pyiqa, or variance of the Laplacian) and picks K: A sharpest, B sharpest per time chunk, C sharp and different. |
+| `src/feature_extractor.py` | DINOv2 ViT-S/14 view fingerprints for method C. |
+| `src/preview_selection.py` | Runs A, B and C on a video and saves contact sheets and a score plot to inspect. |
+| `src/blur_experiment.py` | Experiment E1: blurs a known 30% of frames and measures which score finds them. |
+| `tests/test_keyframe_selector.py` | Correctness checks for the above. |
+
+How to run the frame-selection tests and experiments: see [TESTING.md](TESTING.md).
+
 ## Setup
 
 ```
