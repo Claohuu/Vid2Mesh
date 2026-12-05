@@ -1,0 +1,15 @@
+# PyTorch with CUDA: install it first, with the command for your machine from
+# https://pytorch.org/get-started/locally/  e.g. on Windows/Linux with an NVIDIA GPU:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+torch>=2.4
+
+# reconstruction
+pycolmap>=4.0          # COLMAP structure-from-motion (camera poses)
+numpy
+scipy
+scikit-image           # marching cubes
+trimesh                # mesh I/O, GLB export
+fast-simplification    # quadric edge-collapse decimation
+pillow
+opencv-python-headless
+tqdm

@@ -1,0 +1,9 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# generated data and outputs (re-create with the scripts)
+data/synthetic/
+results/*
+!results/.gitkeep

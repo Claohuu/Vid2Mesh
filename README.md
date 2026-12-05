@@ -25,8 +25,50 @@ Compare and contrast the strengths and weaknesses of our approach and what we co
 
 ## Project Structure
 
-- TBD
+Reconstruction half (images of one object -> 3D mesh). It follows the framework of the
+review paper we build on (Liu et al. 2025, *A review on 3D Gaussian splatting for sparse
+view reconstruction*): sparse inputs -> feature extraction (SfM point cloud) -> 3D Gaussian
+optimisation -> anomaly handling (floaters) -> output (marching cubes).
+
+| File | Stage | What it does |
+|---|---|---|
+| `src/camera_estimator.py` | Feature extraction (paper Sec. 4.1) | COLMAP SfM via pycolmap: SIFT, matching + RANSAC, bundle adjustment -> camera poses and sparse point cloud. Also finds the object center (least-squares ray intersection) and the ground plane (our own RANSAC). |
+| `src/gaussian_renderer.py` | 3D Gaussians (Sec. 2.2, Eq. 1-7) | **Our own differentiable Gaussian splatting rasterizer in plain PyTorch** (projection, scanline footprints, depth sort, alpha blending). Runs on CUDA, CPU or Apple MPS. Verified against a brute-force reference by `tests/test_renderer.py`. |
+| `src/gaussian_model.py` | 3D Gaussian generation (Sec. 5) + artifacts (Sec. 6.1) | Initialisation from SfM points, Adam training with L1 + D-SSIM loss (Eq. 11), clone/split/prune density control, KNN floater removal, PSNR/SSIM evaluation on held-out frames, `.ply` export. |
+| `src/mesh_extractor.py` | Outputs (Sec. 3.4) | Renders depth from the Gaussians, TSDF fusion around the object, ground-plane cut, marching cubes, largest component, quadric decimation to a triangle budget, vertex colours, GLB export. |
+| `src/reconstruction.py` | Orchestrator | Runs everything; command line and `reconstruct()` function for the website / experiments. |
+| `src/synthetic_scene.py` | Testing | Ray-traced test object with known cameras and geometry; evaluates pose error, Chamfer distance and F-score. |
 
 ## Setup
 
-- TBD: considering website
+```
+python -m venv .venv
+.venv\Scripts\activate            # Windows  (macOS/Linux: source .venv/bin/activate)
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128   # NVIDIA GPU
+pip install -r requirements.txt
+```
+
+## Usage
+
+```
+# images (frames from the keyframe selector, or photos) -> mesh
+python src/reconstruction.py --images data/<object>/frames --out results/<object>
+python src/reconstruction.py --images ... --out ... --preset fast        # quick check
+python src/reconstruction.py --images ... --out ... --triangles 20000    # polygon budget
+
+# synthetic sanity check with ground truth
+python src/synthetic_scene.py make --out data/synthetic
+python src/reconstruction.py --images data/synthetic/images --out results/synthetic
+python src/synthetic_scene.py eval --data data/synthetic --result results/synthetic
+
+# renderer correctness test
+python tests/test_renderer.py
+```
+
+Outputs in the `--out` folder: `mesh.glb` (open in Blender or any glTF viewer),
+`mesh_master.ply` (full detail), `gaussians.ply` (the splat itself, opens in web splat
+viewers), `renders/` (held-out photo vs our render), `report.json` (all metrics).
+
+For frame-selection experiments, call `reconstruct(..., scene=scene, train_idx=[...],
+test_idx=[...])`: SfM poses are computed once from all frames, the Gaussians are trained
+only on the selected frames, and PSNR/SSIM are measured on a fixed set of held-out frames.
