@@ -16,3 +16,6 @@ fast-simplification    # quadric edge-collapse decimation
 pillow
 opencv-python-headless
 tqdm
+
+# frame selection (pretrained image-quality models)
+pyiqa
