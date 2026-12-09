@@ -2,12 +2,15 @@
 Stage 3 of reconstruction: Gaussians -> triangle mesh (the "Outputs" step, Sec. 3.4 of
 the review: surface extraction with marching cubes).
 
-    1. render a depth map + colour image of the trained Gaussians from every training view
+    1. render a depth map + colour image of the trained Gaussians from every camera
     2. fuse them into a TSDF voxel grid around the object (truncated signed distance,
        Curless & Levoy 1996). Voxels that no view ever saw through stay "solid", like a
-       visual hull, so the result is closed (watertight) even where the camera never looked
+       visual hull, so the result is closed (watertight) even where the camera never looked.
+       With object masks (object_masker.py, SAM 2), voxels that views see as background
+       are carved away, which removes the table and anything next to the object
     3. cut away the ground plane (found with RANSAC in camera_estimator.py)
-    4. marching cubes (Lorensen & Cline 1987) -> triangles; keep the largest piece
+    4. marching cubes (Lorensen & Cline 1987) -> triangles; keep the largest piece;
+       Taubin smoothing (1995) to remove the remaining small bumps
     5. quadric edge-collapse decimation (Garland & Heckbert 1997) to a triangle budget
     6. colour each vertex from the fused colour grid; export GLB / PLY
 """
@@ -26,12 +29,29 @@ import torch.nn.functional as F
 @dataclass
 class MeshConfig:
     resolution: int = 256           # voxels along each side of the object box
-    region_radius: float = 0.5      # object box half-size, as a fraction of mean camera distance
-    truncation_voxels: float = 4.0
+    region_radius: float = 0.5      # first guess at the object box half-size, as a fraction of
+                                     # the camera distance; shrunk to fit the object when it stands
+                                     # on a ground plane (camera_estimator.locate_object)
+    # TSDF band half-width, in voxels of a 256-voxel grid (so it does not change with
+    # `resolution`). It must be wider than the depth noise of the Gaussians, or the surface
+    # comes out bumpy; too wide smears thin parts. On the synthetic scene with 12 training
+    # views, 4 -> 16 raised the F-score from 0.47 to 0.65; wider helped slightly more but
+    # would risk thin parts such as a mug handle.
+    truncation_voxels: float = 16.0
     plane_offset_voxels: float = 1.5  # cut this far above the ground plane
     target_triangles: int = 100_000   # polygon budget for the exported asset
     min_alpha: float = 0.5           # pixels with less accumulated opacity count as empty
     min_view_fraction: float = 0.2   # unseen voxels are solid only if this share of views framed them
+    mask_min_votes: int = 2          # with object masks: carve a voxel once this many views see
+                                     # background there (2 = one bad mask cannot cut the object)
+    mask_min_fraction: float = 0.3   # ...and at least this share of the views that frame it
+                                     # (a few bad masks cannot cut the object either)
+    tsdf_smooth_sigma: float = 0.0   # Gaussian blur of the TSDF before marching cubes (voxels);
+                                     # off: it rounds edges more than it removes bumps
+    smooth_iterations: int = 10      # Taubin smoothing passes on the mesh (keeps its volume)
+    fuse_all_views: bool = True      # fuse depth from every registered camera, not only the
+                                     # training ones: more depth maps average out the noise
+    max_fuse_views: int = 90         # cap on the cameras used for fusion (evenly spaced)
 
 
 def object_frame(center, plane, cameras):
@@ -50,8 +70,15 @@ def object_frame(center, plane, cameras):
 
 @torch.no_grad()
 def fuse_tsdf(model, cams, center, radius, frame, plane, cfg: MeshConfig, near, device="cuda",
-              verbose=True):
-    """Returns tsdf (R,R,R), color (R,R,R,3), weight (R,R,R), and grid->world info."""
+              verbose=True, masks=None):
+    """Returns tsdf (R,R,R), color (R,R,R,3), weight (R,R,R), and grid->world info.
+
+    masks: optional list (one per camera in `cams`) of boolean (H, W) tensors at the render
+    size, True on the object (e.g. from object_masker.py). Pixels outside the mask add no
+    depth or colour. A voxel is carved away when at least cfg.mask_min_votes views, and at
+    least cfg.mask_min_fraction of the views that frame it, see it as background (a visual
+    hull that tolerates bad masks). A None entry means no mask for that view.
+    """
     R = cfg.resolution
     # box in the local frame: x,z in [-r, r]; y from the ground (or -r) to 2r above it
     y0 = -radius
@@ -61,7 +88,7 @@ def fuse_tsdf(model, cams, center, radius, frame, plane, cfg: MeshConfig, near, 
     lo = np.array([-radius, y0, -radius])
     hi = np.array([radius, y0 + 2 * radius, radius])
     voxel = (hi - lo) / (R - 1)
-    trunc = cfg.truncation_voxels * voxel.max()
+    trunc = cfg.truncation_voxels * (hi - lo).max() / 255
 
     lin = [torch.linspace(float(lo[i]), float(hi[i]), R, device=device) for i in range(3)]
     gx, gy, gz = torch.meshgrid(*lin, indexing="ij")
@@ -74,6 +101,7 @@ def fuse_tsdf(model, cams, center, radius, frame, plane, cfg: MeshConfig, near, 
     in_view = torch.zeros(R ** 3, device=device)    # how many cameras had the voxel in frame
     color = torch.zeros(R ** 3, 3, device=device)
     cweight = torch.zeros(R ** 3, device=device)
+    bg_votes = torch.zeros(R ** 3, device=device) if masks is not None else None
 
     for i, cam in enumerate(cams):
         out = model.render(cam, None, torch.zeros(3, device=device), near=near,
@@ -89,6 +117,11 @@ def fuse_tsdf(model, cams, center, radius, frame, plane, cfg: MeshConfig, near, 
         idx = inside.nonzero().squeeze(1)
         in_view[idx] += 1
         uu, vv, zz = u[idx], v[idx], z[idx]
+        if masks is not None and masks[i] is not None:   # background pixels: vote, ignore
+            bg = ~masks[i][vv, uu]
+            bg_votes[idx[bg]] += 1
+            fg = ~bg
+            idx, uu, vv, zz = idx[fg], uu[fg], vv[fg], zz[fg]
         d = depth[vv, uu]
         sees_through = empty[vv, uu] | (d <= 0)
         sdf = torch.where(sees_through, torch.full_like(zz, trunc), d - zz)
@@ -110,6 +143,9 @@ def fuse_tsdf(model, cams, center, radius, frame, plane, cfg: MeshConfig, near, 
     # space, e.g. high above the object, and count as empty.
     min_views = max(3, int(cfg.min_view_fraction * len(cams)))
     tsdf[(weight == 0) & (in_view < min_views)] = 1.0
+    if bg_votes is not None:      # carve only what enough views agree is background
+        tsdf[(bg_votes >= cfg.mask_min_votes)
+             & (bg_votes >= cfg.mask_min_fraction * in_view)] = 1.0
 
     # cut below the ground plane and close the box faces so marching cubes gives a closed mesh
     tsdf = tsdf.reshape(R, R, R)
@@ -140,15 +176,18 @@ def _sample_colors(color_grid, cweight, verts_grid):
 
 
 def extract_mesh(model, cams, center, radius, frame, plane, cfg: MeshConfig, near,
-                 device="cuda", verbose=True):
+                 device="cuda", verbose=True, masks=None):
     """Full stage 3. Returns (master_mesh, final_mesh, info) as trimesh objects, both in the
-    object frame (y up, origin on the ground under the object)."""
+    object frame (y up, origin on the ground under the object). masks: see fuse_tsdf."""
     import trimesh
     from skimage.measure import marching_cubes
 
     tsdf, color, cweight, lo, voxel = fuse_tsdf(model, cams, center, radius, frame, plane,
-                                                cfg, near, device, verbose)
+                                                cfg, near, device, verbose, masks)
     vol = tsdf.cpu().numpy()
+    if cfg.tsdf_smooth_sigma > 0:      # average out depth noise between neighbouring voxels
+        from scipy.ndimage import gaussian_filter
+        vol = gaussian_filter(vol, cfg.tsdf_smooth_sigma, mode="nearest")
     if vol.min() >= 0:
         raise RuntimeError("TSDF has no surface: object region empty (bad poses or radius?)")
     verts_g, faces, _, _ = marching_cubes(vol, level=0.0)
@@ -162,6 +201,9 @@ def extract_mesh(model, cams, center, radius, frame, plane, cfg: MeshConfig, nea
         mesh = max(parts, key=lambda m: len(m.faces))
     if mesh.is_watertight and mesh.volume < 0:   # make normals point outward
         mesh.invert()
+    if cfg.smooth_iterations > 0:      # Taubin (1995): smooths bumps without shrinking
+        trimesh.smoothing.filter_taubin(mesh, lamb=0.5, nu=-0.53,
+                                        iterations=cfg.smooth_iterations)
     info = {"marching_cubes_triangles": int(len(faces)), "components": int(len(parts))}
 
     def colorize(m):

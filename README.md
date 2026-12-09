@@ -35,8 +35,10 @@ optimisation -> anomaly handling (floaters) -> output (marching cubes).
 | `src/camera_estimator.py` | Feature extraction (paper Sec. 4.1) | COLMAP SfM via pycolmap: SIFT, matching + RANSAC, bundle adjustment -> camera poses and sparse point cloud. Also finds the object center (least-squares ray intersection) and the ground plane (our own RANSAC). |
 | `src/gaussian_renderer.py` | 3D Gaussians (Sec. 2.2, Eq. 1-7) | **Our own differentiable Gaussian splatting rasterizer in plain PyTorch** (projection, scanline footprints, depth sort, alpha blending). Runs on CUDA, CPU or Apple MPS. Verified against a brute-force reference by `tests/test_renderer.py`. |
 | `src/gaussian_model.py` | 3D Gaussian generation (Sec. 5) + artifacts (Sec. 6.1) | Initialisation from SfM points, Adam training with L1 + D-SSIM loss (Eq. 11), clone/split/prune density control, KNN floater removal, PSNR/SSIM evaluation on held-out frames, `.ply` export. |
-| `src/mesh_extractor.py` | Outputs (Sec. 3.4) | Renders depth from the Gaussians, TSDF fusion around the object, ground-plane cut, marching cubes, largest component, quadric decimation to a triangle budget, vertex colours, GLB export. |
+| `src/object_masker.py` | Anomaly handling (background) | **SAM 2.1 tiny** (pretrained, used as-is) tracks the object through every frame from one box prompt; the box is found automatically from the COLMAP points above the table, or given by the user. |
+| `src/mesh_extractor.py` | Outputs (Sec. 3.4) | Renders depth from the Gaussians from every registered camera, TSDF fusion around the object, background carved away with the object masks, ground-plane cut, marching cubes, largest component, Taubin smoothing, quadric decimation to a triangle budget, vertex colours, GLB export. |
 | `src/reconstruction.py` | Orchestrator | Runs everything; command line and `reconstruct()` function for the website / experiments. |
+| `src/pipeline.py` | Video -> mesh | Frames -> COLMAP on **all** frames -> pick K frames -> masks -> Gaussians on the K frames -> mesh. `video_to_mesh()` is the website entry point. |
 | `src/synthetic_scene.py` | Testing | Ray-traced test object with known cameras and geometry; evaluates pose error, Chamfer distance and F-score. |
 
 Frame-selection half (video -> the K clearest frames that cover every side). Pretrained
@@ -73,6 +75,10 @@ python src/pipeline.py "path/to/video.mov" results/job1 --preset fast --fps 8
 python src/reconstruction.py --images data/<object>/frames --out results/<object>
 python src/reconstruction.py --images ... --out ... --preset fast        # quick check
 python src/reconstruction.py --images ... --out ... --triangles 20000    # polygon budget
+python src/reconstruction.py --images ... --out ... --masks              # SAM 2: drop background
+
+# video -> mesh (frame selection + reconstruction + masks)
+python src/pipeline.py path/to/video.mp4 results/job1 --preset fast
 
 # synthetic sanity check with ground truth
 python src/synthetic_scene.py make --out data/synthetic
@@ -90,3 +96,5 @@ viewers), `renders/` (held-out photo vs our render), `report.json` (all metrics)
 For frame-selection experiments, call `reconstruct(..., scene=scene, train_idx=[...],
 test_idx=[...])`: SfM poses are computed once from all frames, the Gaussians are trained
 only on the selected frames, and PSNR/SSIM are measured on a fixed set of held-out frames.
+Do not run SfM on the selected frames alone: they are too far apart for COLMAP to match
+(on the synthetic scene it placed 2 of 12 cameras), and the mesh falls apart.

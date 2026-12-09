@@ -194,7 +194,7 @@ def umeyama(src, dst):
     return s, R, mu_d - s * R @ mu_s
 
 
-def gt_surface_samples(n=200_000, seed=0):
+def gt_surface_samples(n=200_000, seed=0, with_normals=False):
     """Points on the visible true surface (box without its bottom face + ball)."""
     import trimesh
     box = trimesh.creation.box(bounds=np.stack([BOX_LO, BOX_HI]))
@@ -203,7 +203,9 @@ def gt_surface_samples(n=200_000, seed=0):
     ball = trimesh.creation.icosphere(subdivisions=5, radius=SPHERE_R)
     ball.apply_translation(SPHERE_C)
     # (the ball only touches the box top at one point, so nothing is hidden inside)
-    return trimesh.sample.sample_surface(trimesh.util.concatenate([box, ball]), n, seed=seed)[0]
+    both = trimesh.util.concatenate([box, ball])
+    pts, face = trimesh.sample.sample_surface(both, n, seed=seed)
+    return (pts, both.face_normals[face]) if with_normals else pts
 
 
 def evaluate(data: Path, result: Path, f_threshold: float = 0.02) -> dict:
@@ -240,11 +242,13 @@ def evaluate(data: Path, result: Path, f_threshold: float = 0.02) -> dict:
         center = np.array(m["object_to_world"]["center"])
         v_world = v @ frame.T + center
         mesh.vertices = (s * (R @ v_world.T)).T + t
-        pred = trimesh.sample.sample_surface(mesh, 200_000, seed=0)[0]
+        pred, pface = trimesh.sample.sample_surface(mesh, 200_000, seed=0)
+        pnorm = mesh.face_normals[pface]
         # ignore predicted points on the floor cut (the true object has no bottom face there)
-        pred = pred[pred[:, 1] > 0.01]
-        true = gt_surface_samples()
-        d_pt = cKDTree(true).query(pred)[0]    # accuracy: prediction -> truth
+        above = pred[:, 1] > 0.01
+        pred, pnorm = pred[above], pnorm[above]
+        true, tnorm = gt_surface_samples(with_normals=True)
+        d_pt, nn = cKDTree(true).query(pred)   # accuracy: prediction -> truth
         d_tp = cKDTree(pred).query(true)[0]    # completeness: truth -> prediction
         prec = float((d_pt < f_threshold).mean())
         rec = float((d_tp < f_threshold).mean())
@@ -255,6 +259,9 @@ def evaluate(data: Path, result: Path, f_threshold: float = 0.02) -> dict:
             f"precision@{f_threshold}": prec,
             f"recall@{f_threshold}": rec,
             f"fscore@{f_threshold}": 2 * prec * rec / max(prec + rec, 1e-9),
+            # smoothness: |cos| between each predicted surface normal and the true normal at
+            # the nearest true point (1 = surface directions match; bumps pull it down)
+            "normal_consistency": float(np.abs((pnorm * tnorm[nn]).sum(1)).mean()),
             "object_height_units": 1.06,
         })
         aligned = mesh.copy()

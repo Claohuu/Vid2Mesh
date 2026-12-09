@@ -8,6 +8,11 @@ frames and is scored on the same held-out frames, so runs are directly comparabl
     python src/frame_count_experiment.py --images data/synthetic/images \
         --out results/frames_synthetic --counts 6 12 24 all --selectors uniform random
 
+Selectors: uniform, random, sharpest, and the keyframe selectors named <method>_<metric>,
+with method a, b or c and metric laplacian, musiq, clipiqa, niqe or brisque (b_laplacian,
+b_musiq, c_musiq, ...). For example:
+    --selectors uniform random a_laplacian b_laplacian b_musiq c_musiq
+
 Add your own selector to SELECTORS (e.g. the learned frame selector): it gets the list
 of candidate camera indices and K and returns K of them.
 """
@@ -26,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from camera_estimator import Scene, run_sfm                     # noqa: E402
 from gaussian_model import TrainConfig                           # noqa: E402
 from reconstruction import reconstruct                           # noqa: E402
+import keyframe_selector as ks                                   # noqa: E402
 
 
 def select_uniform(candidates, k, scene):
@@ -50,6 +56,53 @@ def select_sharpest(candidates, k, scene):
 
 
 SELECTORS = {"uniform": select_uniform, "random": select_random, "sharpest": select_sharpest}
+
+
+# ---- our keyframe selectors, registered as <method>_<metric>, e.g. b_laplacian ------
+_score_cache: dict = {}      # (metric, image path) -> score; every K reuses the same scores
+_feat_cache: dict = {}       # image path -> DINOv2 feature (method C only)
+
+
+def _scores(paths, metric):
+    """Scores for `paths`, computing only the ones not seen before (MUSIQ etc. are slow)."""
+    todo = [p for p in paths if (metric, p) not in _score_cache]
+    if todo:
+        for p, v in zip(todo, ks.score_frames(todo, metric)):
+            _score_cache[(metric, p)] = float(v)
+    return np.array([_score_cache[(metric, p)] for p in paths])
+
+
+def _features(paths):
+    """DINOv2 fingerprints for `paths`, computing only the ones not seen before."""
+    from feature_extractor import extract_features
+    todo = [p for p in paths if p not in _feat_cache]
+    if todo:
+        for p, f in zip(todo, extract_features(todo)):
+            _feat_cache[p] = f
+    return np.stack([_feat_cache[p] for p in paths])
+
+
+def make_keyframe_selector(method, metric):
+    """Build a selector (candidates, k, scene) -> K camera indices from keyframe_selector.
+
+    method: "A", "B" or "C". metric: one of keyframe_selector.METRICS.
+    """
+    def select(candidates, k, scene):
+        candidates = sorted(candidates)
+        paths = [scene.cameras[i].image_path for i in candidates]
+        scores = _scores(paths, metric)
+        if method == "C":
+            local = ks.select_sharp_and_different(scores, _features(paths), k)
+        else:
+            local = ks.METHODS[method](scores, k)
+        # `local` are positions within `candidates`; map back to real camera indices
+        return sorted(candidates[j] for j in local)
+    return select
+
+
+for _method in "ABC":
+    for _metric in ks.METRICS:
+        SELECTORS[f"{_method.lower()}_{_metric}"] = make_keyframe_selector(_method, _metric)
 
 
 def main():

@@ -213,8 +213,9 @@ def fit_ground_plane(points: np.ndarray, cameras: list[Camera], center: np.ndarr
                      radius: float, iters: int = 2000, seed: int = 0):
     """RANSAC plane fit (Fischler & Bolles 1981) to the sparse points near the object.
 
-    Returns (normal, offset, inlier_fraction) with the normal pointing toward the cameras,
-    so `normal @ x + offset > 0` is the side the cameras (and the object) are on.
+    Returns (normal, offset, inlier_fraction, noise) with the normal pointing toward the
+    cameras, so `normal @ x + offset > 0` is the side the cameras (and the object) are on;
+    noise is the robust std of the inliers' distances to the plane.
     Returns None when there is no convincing plane (e.g. object held in the air).
     """
     near = points[np.linalg.norm(points - center, axis=1) < 2.5 * radius]
@@ -239,13 +240,60 @@ def fit_ground_plane(points: np.ndarray, cameras: list[Camera], center: np.ndarr
     # refine with least squares on inliers
     inl = near[np.abs(near @ n + d) < thresh]
     c = inl.mean(0)
-    n = np.linalg.svd(inl - c)[2][-1]
+    n = np.linalg.svd(inl - c, full_matrices=False)[2][-1]   # full U would be N x N
     d = -n @ c
     cam_centers = np.array([cam.center for cam in cameras])
     if np.median(cam_centers @ n + d) < 0:
         n, d = -n, -d
     frac = count / len(near)
-    # the plane must be below the object center and hold a decent share of points
-    if frac < 0.15 or (n @ center + d) <= 0:
+    h = inl @ n + d
+    noise = 1.4826 * float(np.median(np.abs(h - np.median(h))))
+    # The plane must hold a decent share of the points and must not be far above the
+    # center. Being a little above is normal: for a flat object filmed from above (a banana
+    # on the pavement) the camera rays cross at or even under the ground.
+    if frac < 0.15 or (n @ center + d) < -0.5 * radius:
         return None
-    return n, float(d), float(frac)
+    return n, float(d), float(frac), noise
+
+
+def locate_object(points: np.ndarray, cameras: list[Camera], region_radius: float = 0.5,
+                  all_cameras: list[Camera] | None = None, min_points: int = 30) -> dict:
+    """Where the object is: box center, box half-size, ground plane, object's SfM points.
+
+    First a rough guess: the point the cameras look at (estimate_object_center) and a box
+    of region_radius x the camera distance. If there is a ground plane, the object's own
+    SfM points are the ones sticking out of it (more than 4x the plane's noise, near the
+    rough center, minus outliers). The box is then shrunk around them and set on the
+    plane, so the mesh grid spends its voxels on the object, not on the floor around it.
+
+    Returns {"center", "radius", "plane": (normal, offset) or None,
+             "object_points": (N, 3) array or None}.
+    """
+    center = estimate_object_center(cameras)
+    cam_dist = float(np.mean([np.linalg.norm(c.center - center) for c in cameras]))
+    radius = region_radius * cam_dist
+    fit = fit_ground_plane(points, all_cameras or cameras, center, radius)
+    if fit is None:
+        return {"center": center, "radius": radius, "plane": None, "object_points": None}
+    n, d, _, noise = fit
+    h = points @ n + d
+    foot = points - np.outer(h, n)
+    c_foot = center - (n @ center + d) * n
+    obj = points[(h > 4 * noise) & (np.linalg.norm(foot - c_foot, axis=1) < radius)]
+    if len(obj) >= min_points:
+        core = np.median(obj, axis=0)
+        dist = np.linalg.norm(obj - core, axis=1)
+        obj = obj[dist < 2.5 * np.median(dist)]
+    if len(obj) < min_points:     # nothing clearly sticks out: rough box, kept above ground
+        if n @ center + d < 0:
+            center = c_foot
+        return {"center": center, "radius": radius, "plane": (n, d), "object_points": None}
+    h_obj = obj @ n + d
+    feet = obj - np.outer(h_obj, n)
+    mid = np.median(feet, axis=0)
+    half_width = float(np.percentile(np.linalg.norm(feet - mid, axis=1), 95))
+    height = float(np.percentile(h_obj, 98))
+    # the mesh box spans [-r, r] sideways and from the plane to 2r above it
+    r = float(np.clip(1.3 * max(half_width, 0.6 * height), 0.1 * cam_dist, radius))
+    return {"center": mid + 0.5 * height * n, "radius": r, "plane": (n, d),
+            "object_points": obj}
