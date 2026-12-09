@@ -61,6 +61,9 @@ python -m venv .venv
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128   # NVIDIA GPU
 pip install -r requirements.txt
 pip install gradio
+source .venv/bin/activate
+pip install -r requirements.txt
+python src/pipeline.py "path/to/video.mov" results/job1 --preset fast --fps 8
 ```
 
 ## Usage
