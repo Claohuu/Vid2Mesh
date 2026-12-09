@@ -29,7 +29,9 @@ import torch.nn.functional as F
 @dataclass
 class MeshConfig:
     resolution: int = 256           # voxels along each side of the object box
-    region_radius: float = 0.5      # object box half-size, as a fraction of mean camera distance
+    region_radius: float = 0.5      # first guess at the object box half-size, as a fraction of
+                                     # the camera distance; shrunk to fit the object when it stands
+                                     # on a ground plane (camera_estimator.locate_object)
     # TSDF band half-width, in voxels of a 256-voxel grid (so it does not change with
     # `resolution`). It must be wider than the depth noise of the Gaussians, or the surface
     # comes out bumpy; too wide smears thin parts. On the synthetic scene with 12 training
@@ -42,6 +44,8 @@ class MeshConfig:
     min_view_fraction: float = 0.2   # unseen voxels are solid only if this share of views framed them
     mask_min_votes: int = 2          # with object masks: carve a voxel once this many views see
                                      # background there (2 = one bad mask cannot cut the object)
+    mask_min_fraction: float = 0.3   # ...and at least this share of the views that frame it
+                                     # (a few bad masks cannot cut the object either)
     tsdf_smooth_sigma: float = 0.0   # Gaussian blur of the TSDF before marching cubes (voxels);
                                      # off: it rounds edges more than it removes bumps
     smooth_iterations: int = 10      # Taubin smoothing passes on the mesh (keeps its volume)
@@ -71,8 +75,9 @@ def fuse_tsdf(model, cams, center, radius, frame, plane, cfg: MeshConfig, near, 
 
     masks: optional list (one per camera in `cams`) of boolean (H, W) tensors at the render
     size, True on the object (e.g. from object_masker.py). Pixels outside the mask add no
-    depth or colour, and a voxel that at least cfg.mask_min_votes views see as background is
-    carved away (a visual hull that tolerates one bad mask).
+    depth or colour. A voxel is carved away when at least cfg.mask_min_votes views, and at
+    least cfg.mask_min_fraction of the views that frame it, see it as background (a visual
+    hull that tolerates bad masks). A None entry means no mask for that view.
     """
     R = cfg.resolution
     # box in the local frame: x,z in [-r, r]; y from the ground (or -r) to 2r above it
@@ -112,7 +117,7 @@ def fuse_tsdf(model, cams, center, radius, frame, plane, cfg: MeshConfig, near, 
         idx = inside.nonzero().squeeze(1)
         in_view[idx] += 1
         uu, vv, zz = u[idx], v[idx], z[idx]
-        if masks is not None:                      # background pixels: vote, then ignore
+        if masks is not None and masks[i] is not None:   # background pixels: vote, ignore
             bg = ~masks[i][vv, uu]
             bg_votes[idx[bg]] += 1
             fg = ~bg
@@ -138,8 +143,9 @@ def fuse_tsdf(model, cams, center, radius, frame, plane, cfg: MeshConfig, near, 
     # space, e.g. high above the object, and count as empty.
     min_views = max(3, int(cfg.min_view_fraction * len(cams)))
     tsdf[(weight == 0) & (in_view < min_views)] = 1.0
-    if bg_votes is not None:
-        tsdf[bg_votes >= cfg.mask_min_votes] = 1.0
+    if bg_votes is not None:      # carve only what enough views agree is background
+        tsdf[(bg_votes >= cfg.mask_min_votes)
+             & (bg_votes >= cfg.mask_min_fraction * in_view)] = 1.0
 
     # cut below the ground plane and close the box faces so marching cubes gives a closed mesh
     tsdf = tsdf.reshape(R, R, R)

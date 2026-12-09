@@ -40,8 +40,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from camera_estimator import (Scene, run_sfm, estimate_object_center,  # noqa: E402
-                              fit_ground_plane)
+from camera_estimator import Scene, run_sfm, locate_object  # noqa: E402
 from gaussian_model import TrainConfig, train_gaussians, evaluate     # noqa: E402
 from mesh_extractor import MeshConfig, object_frame, extract_mesh, export_meshes  # noqa: E402
 
@@ -96,14 +95,12 @@ def reconstruct(image_dir, out_dir, preset: str = "default", train_cfg: TrainCon
         t = time.time()
         prog("masks", 0.0)
         from object_masker import masks_for_scene
-        c_all = estimate_object_center(scene.cameras)
-        r_all = mesh_cfg.region_radius * float(np.mean(
-            [np.linalg.norm(c.center - c_all) for c in scene.cameras]))
-        pl = fit_ground_plane(scene.points, scene.cameras, c_all, r_all)
+        loc = locate_object(scene.points, scene.cameras, mesh_cfg.region_radius)
         mp = mask_prompt or {}
-        masks_dir = masks_for_scene(scene, out / "masks", c_all, r_all, pl[:2] if pl else None,
-                                    box=mp.get("box"), points=mp.get("points"),
-                                    prompt_name=mp.get("frame"), verbose=verbose)
+        masks_dir = masks_for_scene(scene, out / "masks", loc["center"], loc["radius"],
+                                    loc["plane"], box=mp.get("box"), points=mp.get("points"),
+                                    prompt_name=mp.get("frame"), verbose=verbose,
+                                    obj_points=loc["object_points"])
         timings["masks_s"] = round(time.time() - t, 1)
         prog("masks", 1.0)
     elif masks:
@@ -121,13 +118,13 @@ def reconstruct(image_dir, out_dir, preset: str = "default", train_cfg: TrainCon
 
     # where is the object? (pure geometry: camera rays + RANSAC ground plane)
     train_cams_np = [scene.cameras[i] for i in res.train_idx]
-    center = estimate_object_center(train_cams_np)
-    cam_dist = float(np.mean([np.linalg.norm(c.center - center) for c in train_cams_np]))
-    radius = mesh_cfg.region_radius * cam_dist
-    plane = fit_ground_plane(scene.points, scene.cameras, center, radius)
-    plane = plane[:2] if plane else None
+    loc = locate_object(scene.points, train_cams_np, mesh_cfg.region_radius, scene.cameras)
+    center, radius, plane = loc["center"], loc["radius"], loc["plane"]
+    n_obj = 0 if loc["object_points"] is None else len(loc["object_points"])
     say(f"[mesh] object center {np.round(center, 3)}, radius {radius:.3f}, "
-        f"ground plane {'found' if plane else 'not found'}")
+        f"ground plane {'found' if plane else 'not found'}, {n_obj} object points")
+    report["object_region"] = {"center": center.tolist(), "radius": radius,
+                               "ground_plane": plane is not None, "object_points": n_obj}
 
     # anomaly handling (review Sec. 6.1): KNN floater removal near the object, re-evaluate
     removed = res.model.remove_floaters(center, radius * 1.5)
@@ -148,6 +145,9 @@ def reconstruct(image_dir, out_dir, preset: str = "default", train_cfg: TrainCon
         if masks_dir:
             from object_masker import load_masks
             mk = load_masks(cams_np, cams, masks_dir, device)
+            lost = sum(m is None for m in mk)
+            if lost:
+                say(f"[mesh] {lost} of {len(mk)} masks ignored (object not found in them)")
         say(f"[mesh] fusing {len(cams)} views{' with object masks' if mk else ''}")
         try:
             report["mesh"] = _mesh_and_export(res.model, cams, center, radius, plane,
@@ -213,10 +213,8 @@ def remesh(out_dir, mesh_cfg: MeshConfig, max_image_side: int = 800, device=None
     side = report["train_config"].get("max_image_side", max_image_side)
     cams = [RenderCamera.from_numpy(c.K, c.R, c.t, c.width, c.height, device,
                                     min(1.0, side / max(c.width, c.height))) for c in train]
-    center = estimate_object_center(train)
-    radius = mesh_cfg.region_radius * float(np.mean([np.linalg.norm(c.center - center) for c in train]))
-    plane = fit_ground_plane(scene.points, scene.cameras, center, radius)
-    plane = plane[:2] if plane else None
+    loc = locate_object(scene.points, train, mesh_cfg.region_radius, scene.cameras)
+    center, radius, plane = loc["center"], loc["radius"], loc["plane"]
     near = 0.01 * scene_extent(scene.cameras)[1] / 1.1
     train_idx = [i for i, c in enumerate(scene.cameras) if c.name in names]
     cams_np, cams = _mesh_cameras(scene, train_idx, cams, mesh_cfg, side, device)

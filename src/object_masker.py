@@ -90,7 +90,8 @@ def track_object(frames, prompt_frame: int = 0, box=None, points=None, model_id:
     return out
 
 
-def auto_prompt(scene, center, radius, plane, min_points: int = 15, pad: float = 0.1):
+def auto_prompt(scene, center, radius, plane, min_points: int = 15, pad: float = 0.1,
+                obj_points=None):
     """Pick a frame and a prompt for the object from geometry alone.
 
     Object points = COLMAP points near the object center (horizontally) and clearly above
@@ -99,6 +100,9 @@ def auto_prompt(scene, center, radius, plane, min_points: int = 15, pad: float =
     median point than is typical are dropped. The box around the central 90% of the
     remaining points, padded by `pad`, is the prompt. The frame chosen is the one that
     sees the most object points with the box not touching the image border.
+
+    obj_points: the object's SfM points if already known (camera_estimator.locate_object);
+    then the selection above is skipped.
 
     Returns (camera index, box or None, click): box is None when too few object points
     were found; click is the projected object center, the fallback prompt.
@@ -114,7 +118,10 @@ def auto_prompt(scene, center, radius, plane, min_points: int = 15, pad: float =
         keep = np.linalg.norm(pts - center, axis=1) < 0.5 * radius
     obj = pts[keep]
     core = center
-    if len(obj) >= min_points:
+    if obj_points is not None and len(obj_points) >= min_points:
+        obj = np.asarray(obj_points)
+        core = np.median(obj, axis=0)
+    elif len(obj) >= min_points:
         core = np.median(obj, axis=0)
         dist = np.linalg.norm(obj - core, axis=1)
         obj = obj[dist < 2.0 * np.median(dist)]
@@ -162,7 +169,8 @@ def masks_look_valid(masks, prompt_frame: int, min_cover: float = 0.002,
 
 
 def masks_for_scene(scene, out_dir, center, radius, plane, box=None, points=None,
-                    prompt_name: str | None = None, verbose: bool = True) -> Path | None:
+                    prompt_name: str | None = None, verbose: bool = True,
+                    obj_points=None) -> Path | None:
     """Track the object through every registered (undistorted) frame of `scene` and save
     out_dir/<frame name>.png (white = object). Frames are used in file-name (= time) order.
 
@@ -184,7 +192,7 @@ def masks_for_scene(scene, out_dir, center, radius, plane, box=None, points=None
         k = names.index(prompt_name) if prompt_name in names else 0
         tries.append((k, box, points, "given prompt"))
     else:
-        ci, abox, click = auto_prompt(scene, center, radius, plane)
+        ci, abox, click = auto_prompt(scene, center, radius, plane, obj_points=obj_points)
         k = names.index(scene.cameras[ci].name)
         if abox is not None:
             tries.append((k, abox, None, f"automatic box {np.round(abox).astype(int).tolist()}"))
@@ -204,9 +212,11 @@ def masks_for_scene(scene, out_dir, center, radius, plane, box=None, points=None
     return None
 
 
-def load_masks(cams_np, render_cams, masks_dir, device):
-    """Masks for the mesh step: one boolean tensor per camera at its render size.
-    A frame without a mask file counts as all-object (it carves nothing)."""
+def load_masks(cams_np, render_cams, masks_dir, device, min_rel_cover: float = 0.15):
+    """Masks for the mesh step: one boolean tensor per camera at its render size, or None
+    for "no mask" (carves nothing): a frame without a mask file, or one where SAM 2 lost the
+    object (mask much smaller than the typical one, e.g. in dark frames at the start of a
+    video). Such a mask would otherwise vote the object itself away."""
     import torch
     import torch.nn.functional as F
     from PIL import Image
@@ -215,12 +225,16 @@ def load_masks(cams_np, render_cams, masks_dir, device):
     for c, rc in zip(cams_np, render_cams):
         p = Path(masks_dir) / (Path(c.name).stem + ".png")
         if not p.exists():
-            masks.append(torch.ones(rc.height, rc.width, dtype=torch.bool, device=device))
+            masks.append(None)
             continue
         m = torch.from_numpy(np.asarray(Image.open(p).convert("L")) > 127).float()
         m = F.interpolate(m[None, None], size=(rc.height, rc.width), mode="nearest")[0, 0]
         masks.append(m.to(device) > 0.5)
-    return masks
+    cover = [float(m.float().mean()) if m is not None else None for m in masks]
+    typical = np.median([c for c in cover if c is not None]) if any(
+        c is not None for c in cover) else 0.0
+    return [None if (c is None or c < min_rel_cover * typical) else m
+            for m, c in zip(masks, cover)]
 
 
 def main():
