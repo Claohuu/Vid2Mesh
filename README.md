@@ -32,7 +32,7 @@ optimisation -> anomaly handling (floaters) -> output (marching cubes).
 
 | File | Stage | What it does |
 |---|---|---|
-| `src/camera_estimator.py` | Feature extraction (paper Sec. 4.1) | COLMAP SfM via pycolmap: SIFT, matching + RANSAC, bundle adjustment -> camera poses and sparse point cloud. Also finds the object center (least-squares ray intersection) and the ground plane (our own RANSAC). |
+| `src/camera_estimator.py` | Feature extraction (paper Sec. 4.1) | COLMAP SfM via pycolmap: SIFT, matching + RANSAC, bundle adjustment -> camera poses and sparse point cloud. Also finds the object center (least-squares ray intersection), the ground plane (our own RANSAC) and the object's own 3D points (those sticking out of the plane), and fits the mesh box tightly around them. |
 | `src/gaussian_renderer.py` | 3D Gaussians (Sec. 2.2, Eq. 1-7) | **Our own differentiable Gaussian splatting rasterizer in plain PyTorch** (projection, scanline footprints, depth sort, alpha blending). Runs on CUDA, CPU or Apple MPS. Verified against a brute-force reference by `tests/test_renderer.py`. |
 | `src/gaussian_model.py` | 3D Gaussian generation (Sec. 5) + artifacts (Sec. 6.1) | Initialisation from SfM points, Adam training with L1 + D-SSIM loss (Eq. 11), clone/split/prune density control, KNN floater removal, PSNR/SSIM evaluation on held-out frames, `.ply` export. |
 | `src/object_masker.py` | Anomaly handling (background) | **SAM 2.1 tiny** (pretrained, used as-is) tracks the object through every frame from one box prompt; the box is found automatically from the COLMAP points above the table, or given by the user. |
