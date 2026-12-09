@@ -19,3 +19,6 @@ tqdm
 
 # frame selection (pretrained image-quality models)
 pyiqa
+
+# object masks: SAM 2.1 tiny through Hugging Face (weights, 156 MB, download on first use)
+transformers>=5.0
