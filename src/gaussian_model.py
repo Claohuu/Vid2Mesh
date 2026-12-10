@@ -48,7 +48,12 @@ class TrainConfig:
     dense_percent: float = 0.01        # clone if smaller than this * extent, else split
     min_opacity: float = 0.005
     max_gaussians: int = 400_000       # protects an 8 GB GPU
-    background: tuple = (0.0, 0.0, 0.0)
+    background: tuple = (0.0, 0.0, 0.0)  # for evaluation renders
+    random_background: bool = True     # train on a new random background colour every step, so
+                                       # the model cannot draw dark parts of the object as
+                                       # see-through (a fixed black background would show
+                                       # through and look right); see-through spots make holes
+                                       # in the mesh
     test_every: int = 8                # every 8th view is held out (standard 3DGS protocol)
     log_every: int = 250
     seed: int = 0
@@ -423,7 +428,8 @@ def train_gaussians(scene, cfg: TrainConfig, device="cuda", train_idx=None, test
         if not perm:
             perm = np.random.permutation(len(train)).tolist()
         cam, gt = train[perm.pop()]
-        out = model.render(cam, sh_deg, bg, near=near)
+        step_bg = torch.rand(3, device=device) if cfg.random_background else bg
+        out = model.render(cam, sh_deg, step_bg, near=near)
         l1 = (out.image - gt).abs().mean()
         loss = (1 - cfg.ssim_weight) * l1 + cfg.ssim_weight * (1 - ssim(out.image, gt))
         loss.backward()

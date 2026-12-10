@@ -34,10 +34,10 @@ class MeshConfig:
                                      # on a ground plane (camera_estimator.locate_object)
     # TSDF band half-width, in voxels of a 256-voxel grid (so it does not change with
     # `resolution`). It must be wider than the depth noise of the Gaussians, or the surface
-    # comes out bumpy; too wide smears thin parts. On the synthetic scene with 12 training
-    # views, 4 -> 16 raised the F-score from 0.47 to 0.65; wider helped slightly more but
-    # would risk thin parts such as a mug handle.
-    truncation_voxels: float = 16.0
+    # comes out bumpy or with holes; too wide smears thin parts such as a mug handle. On the
+    # synthetic scene with 12 training views, 4 -> 16 raised the F-score from 0.47 to 0.65,
+    # and 16 -> 24 (with SAM 2 masks, 60 fused views) from 0.69 to 0.75; 32 was worse again.
+    truncation_voxels: float = 24.0
     plane_offset_voxels: float = 1.5  # cut this far above the ground plane
     target_triangles: int = 100_000   # polygon budget for the exported asset
     min_alpha: float = 0.5           # pixels with less accumulated opacity count as empty
@@ -75,7 +75,7 @@ def fuse_tsdf(model, cams, center, radius, frame, plane, cfg: MeshConfig, near, 
 
     masks: optional list (one per camera in `cams`) of boolean (H, W) tensors at the render
     size, True on the object (e.g. from object_masker.py). Pixels outside the mask add no
-    depth or colour. A voxel is carved away when at least cfg.mask_min_votes views, and at
+    depth or colour, nor do pixels inside it that the Gaussians render see-through. A voxel is carved away when at least cfg.mask_min_votes views, and at
     least cfg.mask_min_fraction of the views that frame it, see it as background (a visual
     hull that tolerates bad masks). A None entry means no mask for that view.
     """
@@ -120,8 +120,11 @@ def fuse_tsdf(model, cams, center, radius, frame, plane, cfg: MeshConfig, near, 
         if masks is not None and masks[i] is not None:   # background pixels: vote, ignore
             bg = ~masks[i][vv, uu]
             bg_votes[idx[bg]] += 1
-            fg = ~bg
-            idx, uu, vv, zz = idx[fg], uu[fg], vv[fg], zz[fg]
+            # On the object, a pixel the Gaussians render see-through is a model error (e.g. a
+            # dark spot the model made transparent), not empty space: it adds nothing, instead
+            # of carving a tunnel through the object (39 tunnels -> none visible on a banana)
+            keep = ~bg & ~empty[vv, uu] & (depth[vv, uu] > 0)
+            idx, uu, vv, zz = idx[keep], uu[keep], vv[keep], zz[keep]
         d = depth[vv, uu]
         sees_through = empty[vv, uu] | (d <= 0)
         sdf = torch.where(sees_through, torch.full_like(zz, trunc), d - zz)

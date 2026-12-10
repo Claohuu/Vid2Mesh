@@ -237,6 +237,41 @@ def load_masks(cams_np, render_cams, masks_dir, device, min_rel_cover: float = 0
             for m, c in zip(masks, cover)]
 
 
+def mask_hull_points(cameras, masks_dir, center, radius, grid: int = 128,
+                     min_rel_cover: float = 0.15) -> np.ndarray:
+    """Where the object is in 3D according to the SAM 2 masks alone (a visual hull): points
+    of a grid around `center` (half-size `radius`) that fall inside the object's outline in
+    every camera that frames them (one miss allowed), seen by at least 80% of the cameras.
+    Needs no COLMAP points on the object, so it also works for shiny or plain objects.
+    Lost masks (much smaller than the typical one) are skipped, as in load_masks."""
+    from PIL import Image
+
+    loaded = []
+    for c in cameras:
+        p = Path(masks_dir) / (Path(c.name).stem + ".png")
+        if p.exists():
+            m = Image.open(p).convert("L").resize((c.width, c.height), Image.NEAREST)
+            loaded.append((c, np.asarray(m) > 127))
+    if not loaded:
+        return np.zeros((0, 3))
+    cover = np.array([m.mean() for _, m in loaded])
+    loaded = [cm for cm, cv in zip(loaded, cover) if cv >= min_rel_cover * np.median(cover)]
+
+    lin = np.linspace(-radius, radius, grid)
+    pts = np.stack(np.meshgrid(lin, lin, lin, indexing="ij"), -1).reshape(-1, 3) + center
+    in_view = np.zeros(len(pts))
+    in_mask = np.zeros(len(pts))
+    for c, m in loaded:
+        pc = pts @ c.R.T + c.t
+        z = np.maximum(pc[:, 2], 1e-9)
+        u = np.floor(c.K[0, 0] * pc[:, 0] / z + c.K[0, 2]).astype(int)
+        v = np.floor(c.K[1, 1] * pc[:, 1] / z + c.K[1, 2]).astype(int)
+        ok = np.where((pc[:, 2] > 0) & (u >= 0) & (u < c.width) & (v >= 0) & (v < c.height))[0]
+        in_view[ok] += 1
+        in_mask[ok[m[v[ok], u[ok]]]] += 1
+    return pts[(in_view >= 0.8 * len(loaded)) & (in_mask >= in_view - 1)]
+
+
 def main():
     ap = argparse.ArgumentParser(description="Track one object through frames with SAM 2")
     ap.add_argument("frames", help="folder of frames (sorted by name = time order)")

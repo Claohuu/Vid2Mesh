@@ -116,15 +116,18 @@ def reconstruct(image_dir, out_dir, preset: str = "default", train_cfg: TrainCon
     report["split"] = {"train": [scene.cameras[i].name for i in res.train_idx],
                        "test": [scene.cameras[i].name for i in res.test_idx]}
 
-    # where is the object? (pure geometry: camera rays + RANSAC ground plane)
+    # where is the object? (pure geometry: camera rays + RANSAC ground plane, checked
+    # against the SAM 2 masks)
     train_cams_np = [scene.cameras[i] for i in res.train_idx]
     loc = locate_object(scene.points, train_cams_np, mesh_cfg.region_radius, scene.cameras)
+    loc = check_ground_with_masks(loc, scene, train_cams_np, masks_dir, mesh_cfg, say)
     center, radius, plane = loc["center"], loc["radius"], loc["plane"]
     n_obj = 0 if loc["object_points"] is None else len(loc["object_points"])
     say(f"[mesh] object center {np.round(center, 3)}, radius {radius:.3f}, "
         f"ground plane {'found' if plane else 'not found'}, {n_obj} object points")
     report["object_region"] = {"center": center.tolist(), "radius": radius,
-                               "ground_plane": plane is not None, "object_points": n_obj}
+                               "ground_plane": plane is not None, "object_points": n_obj,
+                               "ground_vetoed_by_masks": loc.get("ground_vetoed", False)}
 
     # anomaly handling (review Sec. 6.1): KNN floater removal near the object, re-evaluate
     removed = res.model.remove_floaters(center, radius * 1.5)
@@ -167,6 +170,40 @@ def reconstruct(image_dir, out_dir, preset: str = "default", train_cfg: TrainCon
     (out / "report.json").write_text(json.dumps(report, indent=1))
     say(f"done -> {out}")
     return report
+
+
+MAX_OBJECT_BELOW_GROUND = 0.5   # share of the SAM 2 object allowed under the found ground
+
+
+def check_ground_with_masks(loc: dict, scene, cams, masks_dir, mesh_cfg, say=print) -> dict:
+    """Let the SAM 2 masks veto a wrong ground plane.
+
+    With few COLMAP points (a plain table, a shiny object, a low-resolution video) RANSAC can
+    fit a plane that is not the table, e.g. one above the object; cutting below it then
+    deletes the whole object. The masks and the camera poses alone say where the object is
+    (object_masker.mask_hull_points). If more than MAX_OBJECT_BELOW_GROUND of it lies below
+    the plane, the plane is dropped and the mesh box goes back to the first guess (around
+    the point the cameras look at, region_radius x camera distance), so the masks alone
+    carve the object out. On the banana and the synthetic scene 20% / 8% lie below (the
+    hidden ground under the object), on the failed soda video 98%.
+    Returns loc, changed only on a veto ("ground_vetoed": True)."""
+    if loc["plane"] is None or not masks_dir:
+        return loc
+    from camera_estimator import estimate_object_center
+    from object_masker import mask_hull_points
+    c0 = estimate_object_center(cams)
+    cam_dist = float(np.mean([np.linalg.norm(c.center - c0) for c in cams]))
+    r0 = mesh_cfg.region_radius * cam_dist
+    hull = mask_hull_points(scene.cameras, masks_dir, c0, r0)
+    if len(hull) < 50:          # masks too inconsistent to judge
+        return loc
+    n, d = loc["plane"]
+    below = float(np.mean(hull @ n + d < 0))
+    if below <= MAX_OBJECT_BELOW_GROUND:
+        return loc
+    say(f"[mesh] SAM 2 puts {below:.0%} of the object below the found ground: that ground "
+        f"is wrong, so it is ignored and the masks alone carve the object out")
+    return {**loc, "center": c0, "radius": r0, "plane": None, "ground_vetoed": True}
 
 
 def _mesh_cameras(scene, train_idx, train_cams, mesh_cfg, max_side, device):
@@ -213,13 +250,15 @@ def remesh(out_dir, mesh_cfg: MeshConfig, max_image_side: int = 800, device=None
     side = report["train_config"].get("max_image_side", max_image_side)
     cams = [RenderCamera.from_numpy(c.K, c.R, c.t, c.width, c.height, device,
                                     min(1.0, side / max(c.width, c.height))) for c in train]
+    masks_dir = Path(masks_dir) if masks_dir else (out / "masks" if (out / "masks").is_dir()
+                                                    else None)
     loc = locate_object(scene.points, train, mesh_cfg.region_radius, scene.cameras)
+    loc = check_ground_with_masks(loc, scene, train, masks_dir, mesh_cfg,
+                                  print if verbose else (lambda m: None))
     center, radius, plane = loc["center"], loc["radius"], loc["plane"]
     near = 0.01 * scene_extent(scene.cameras)[1] / 1.1
     train_idx = [i for i, c in enumerate(scene.cameras) if c.name in names]
     cams_np, cams = _mesh_cameras(scene, train_idx, cams, mesh_cfg, side, device)
-    masks_dir = Path(masks_dir) if masks_dir else (out / "masks" if (out / "masks").is_dir()
-                                                    else None)
     mk = None
     if masks_dir:
         from object_masker import load_masks

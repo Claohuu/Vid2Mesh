@@ -187,19 +187,23 @@ def render(means: torch.Tensor, quats: torch.Tensor, log_scales: torch.Tensor,
         # ---- 3. sort pairs by pixel; a stable sort keeps the depth order inside a pixel --
         pix, order = torch.sort(pix, stable=True)
         gid = gid.index_select(0, order)
-        if pix.numel() == 0:   # nothing visible: plain background
-            img = background.expand(H, W, 3) + 0.0 * means.sum()
-            zero = torch.zeros(H, W, device=device)
-            return RenderOutput(img, zero, zero, zero if want_median_depth else None,
-                                vis, means2d, radii, 0)
-        # early termination (as in the CUDA rasterizer): once a pixel is opaque
-        # (transmittance < 1e-4) the Gaussians behind it cannot change it, so drop them
-        seg_start = _segment_starts(pix)
-        alpha_ng = _pair_alpha(pix, gid, W, means2d.detach(), conic.detach(), opac.detach())
-        log_t = _exclusive_log_transmittance(alpha_ng, seg_start)
-        keep = log_t > math.log(1e-4)
-        gid, pix = gid[keep], pix[keep]
-        seg_start = _segment_starts(pix)
+        if pix.numel() > 0:
+            # early termination (as in the CUDA rasterizer): once a pixel is opaque
+            # (transmittance < 1e-4) the Gaussians behind it cannot change it, so drop them
+            seg_start = _segment_starts(pix)
+            alpha_ng = _pair_alpha(pix, gid, W, means2d.detach(), conic.detach(), opac.detach())
+            log_t = _exclusive_log_transmittance(alpha_ng, seg_start)
+            keep = log_t > math.log(1e-4)
+            gid, pix = gid[keep], pix[keep]
+            seg_start = _segment_starts(pix)
+
+    if pix.numel() == 0:   # nothing visible: plain background
+        # built outside no_grad, so a training step on such a view has a (zero) gradient
+        # instead of crashing loss.backward()
+        img = background.expand(H, W, 3) + 0.0 * means.sum()
+        zero = torch.zeros(H, W, device=device)
+        return RenderOutput(img, zero, zero, zero if want_median_depth else None,
+                            vis, means2d, radii, 0)
 
     # ---- 4. alpha blending (Eq. 5-7), differentiable ---------------------------------
     alpha = _pair_alpha(pix, gid, W, means2d, conic, opac)

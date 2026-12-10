@@ -1,7 +1,7 @@
 """
 Video -> 3D mesh: connects frame selection to reconstruction.
 
-    video --extract_frames--> candidate frames (about 3 per second)
+    video --extract_frames--> candidate frames (3 per second; more for short videos)
           --run_sfm----------> camera poses for ALL candidates (COLMAP)
           --select_keyframes--> the K clearest frames that cover every side of the object
           --reconstruct------> SAM 2 object masks + 3D Gaussian Splatting on ONLY those K
@@ -49,10 +49,26 @@ from reconstruction import reconstruct                     # noqa: E402
 MIN_FRAMES = 3                  # run_sfm refuses fewer than 3 images
 MIN_REGISTERED_FRACTION = 0.8   # same threshold reconstruct() warns at
 HOLDOUT_EVERY = 8               # every 8th unchosen frame scores the result (test PSNR)
+DEFAULT_FPS = 3.0               # candidate frames per second of video...
+MIN_CANDIDATES = 45             # ...raised for short videos to give at least this many frames
+MAX_FPS = 10.0                  # (a 5 s clip at 3 fps gives only 15 frames: few views for
+                                # COLMAP and the mesh, and nothing left for the methods to choose)
+
+
+def auto_fps(video) -> float:
+    """Frames per second to extract: DEFAULT_FPS, or more (up to MAX_FPS) when the video is
+    too short to give MIN_CANDIDATES frames at that rate."""
+    import cv2
+    cap = cv2.VideoCapture(str(video))
+    src_fps, n = cap.get(cv2.CAP_PROP_FPS), cap.get(cv2.CAP_PROP_FRAME_COUNT)
+    cap.release()
+    if not (src_fps > 0 and n > 0):           # length unknown: keep the default
+        return DEFAULT_FPS
+    return float(min(MAX_FPS, max(DEFAULT_FPS, MIN_CANDIDATES / (n / src_fps))))
 
 
 def video_to_mesh(video, out_dir, k: int = 24, method: str = "B", metric: str = "laplacian",
-                  fps: float = 3.0, preset: str = "default", max_side: int = 1600,
+                  fps: float | None = None, preset: str = "default", max_side: int = 1600,
                   masks: bool = True, mask_prompt: dict | None = None,
                   progress=None, verbose: bool = True) -> dict:
     """
@@ -71,7 +87,8 @@ def video_to_mesh(video, out_dir, k: int = 24, method: str = "B", metric: str = 
         - k: how many frames to train the Gaussians on (capped at the registered frames).
         - method: "A" (sharpest only), "B" (best per time chunk) or "C" (sharp and different).
         - metric: "laplacian", "musiq", "clipiqa", "niqe" or "brisque".
-        - fps: candidate frames extracted per second of video.
+        - fps: candidate frames extracted per second of video. None (default): 3, or more
+               (up to 10) so that a short video still gives about 45 frames (auto_fps).
         - preset: reconstruction quality: "fast", "default" or "quality".
         - max_side: shrink frames so their longer side is at most this many pixels.
         - masks: if True, track the object with SAM 2 and carve the background out of the mesh.
@@ -94,9 +111,10 @@ def video_to_mesh(video, out_dir, k: int = 24, method: str = "B", metric: str = 
     # ---- 1. cut the video into candidate frames ------------------------------------------
     t = time.time()
     prog("frames", 0.0)
+    fps = fps or auto_fps(video)
     candidates = extract_frames(video, out / "candidates", fps, max_side)
     timings["frames_s"] = round(time.time() - t, 1)
-    say(f"[pipeline] {len(candidates)} candidate frames")
+    say(f"[pipeline] {len(candidates)} candidate frames ({fps:g} per second)")
     prog("frames", 1.0)
     if len(candidates) < MIN_FRAMES:
         raise ValueError(f"only {len(candidates)} frames could be extracted; reconstruction "
@@ -160,7 +178,7 @@ def video_to_mesh(video, out_dir, k: int = 24, method: str = "B", metric: str = 
         warning = (f"Only {reg_frac:.0%} of the video's frames could be placed in 3D, so the "
                    f"model may be incomplete. Try a video that circles the object slowly.")
     result = {"mesh": str(recon / "mesh.glb"), "job_dir": str(out),
-              "num_candidates": len(candidates), "num_registered": len(registered),
+              "fps": fps, "num_candidates": len(candidates), "num_registered": len(registered),
               "k": len(idx), "selected": [registered[i].name for i in idx],
               "registered_fraction": reg_frac, "warning": warning,
               "test_psnr": report.get("floater_removal", {}).get("test_psnr"),
@@ -183,7 +201,9 @@ def main():
     ap.add_argument("-k", type=int, default=24, help="frames to train the Gaussians on")
     ap.add_argument("--method", default="B", choices=["A", "B", "C"])
     ap.add_argument("--metric", default="laplacian", choices=METRICS)
-    ap.add_argument("--fps", type=float, default=3.0, help="candidate frames per second")
+    ap.add_argument("--fps", type=float, default=None,
+                    help="candidate frames per second (default: 3, more for short videos "
+                         "so there are about 45 frames)")
     ap.add_argument("--preset", default="default", choices=["fast", "default", "quality"])
     ap.add_argument("--no-masks", action="store_true", help="skip SAM 2 object masks")
     ap.add_argument("--mask-box", type=float, nargs=4, metavar=("X0", "Y0", "X1", "Y1"),
